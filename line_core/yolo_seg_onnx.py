@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
@@ -34,6 +36,7 @@ class YoloSegOnnx:
         conf_thres: float = 0.25,
         iou_thres: float = 0.45,
         mask_thres: float = 0.5,
+        npu_cores: str = "0_1_2",
     ) -> None:
         self.model_path = str(model_path)
         self.model_suffix = Path(self.model_path).suffix.lower()
@@ -41,6 +44,7 @@ class YoloSegOnnx:
         self.conf_thres = float(conf_thres)
         self.iou_thres = float(iou_thres)
         self.mask_thres = float(mask_thres)
+        self.npu_cores = str(npu_cores).lower()
         self.backend = ""
         self.session: Any = None
         self.input_name = ""
@@ -66,14 +70,50 @@ class YoloSegOnnx:
                 raise RuntimeError("rknnlite is not available, cannot load .rknn model")
             self.backend = "rknn"
             self.session = RKNNLite()
-            load_code = self.session.load_rknn(self.model_path)
+            with self._mute_native_output():
+                load_code = self.session.load_rknn(self.model_path)
             if load_code != 0:
                 raise RuntimeError(f"RKNN load_rknn failed with code {load_code}")
-            init_code = self.session.init_runtime(core_mask=RKNNLite.NPU_CORE_AUTO)
+            with self._mute_native_output():
+                init_code = self.session.init_runtime(core_mask=self._resolve_rknn_core_mask())
             if init_code != 0:
                 raise RuntimeError(f"RKNN init_runtime failed with code {init_code}")
         else:
             raise RuntimeError(f"Unsupported model suffix: {self.model_suffix}")
+
+    @contextmanager
+    def _mute_native_output(self):
+        if self.backend != "rknn":
+            yield
+            return
+
+        stdout_fd = os.dup(1)
+        stderr_fd = os.dup(2)
+        try:
+            with open(os.devnull, "w", encoding="utf-8") as devnull:
+                os.dup2(devnull.fileno(), 1)
+                os.dup2(devnull.fileno(), 2)
+                yield
+        finally:
+            os.dup2(stdout_fd, 1)
+            os.dup2(stderr_fd, 2)
+            os.close(stdout_fd)
+            os.close(stderr_fd)
+
+    def _resolve_rknn_core_mask(self) -> Any:
+        if self.backend != "rknn" or RKNNLite is None:
+            return None
+        mapping = {
+            "auto": "NPU_CORE_AUTO",
+            "0": "NPU_CORE_0",
+            "1": "NPU_CORE_1",
+            "2": "NPU_CORE_2",
+            "0_1": "NPU_CORE_0_1",
+            "1_2": "NPU_CORE_1_2",
+            "0_1_2": "NPU_CORE_0_1_2",
+        }
+        attr_name = mapping.get(self.npu_cores, "NPU_CORE_0_1_2")
+        return getattr(RKNNLite, attr_name, RKNNLite.NPU_CORE_AUTO)
 
     def _preprocess(self, image_bgr: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
         height, width = image_bgr.shape[:2]
@@ -154,7 +194,8 @@ class YoloSegOnnx:
         if self.backend == "onnx":
             raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
         elif self.backend == "rknn":
-            raw_outputs = self.session.inference(inputs=[tensor])
+            with self._mute_native_output():
+                raw_outputs = self.session.inference(inputs=[tensor])
         else:
             raise RuntimeError(f"Unsupported backend: {self.backend}")
         pred, proto = self._normalize_outputs(raw_outputs)
@@ -207,6 +248,15 @@ class YoloSegOnnx:
                 )
             )
         return detections
+
+    def forward_only(self, image_bgr: np.ndarray) -> list[np.ndarray]:
+        tensor, _ = self._preprocess(image_bgr)
+        if self.backend == "onnx":
+            return self.session.run(self.output_names, {self.input_name: tensor})
+        if self.backend == "rknn":
+            with self._mute_native_output():
+                return self.session.inference(inputs=[tensor])
+        raise RuntimeError(f"Unsupported backend: {self.backend}")
 
     def release(self) -> None:
         if self.backend == "rknn" and self.session is not None:

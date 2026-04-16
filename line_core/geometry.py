@@ -74,6 +74,13 @@ def _largest_component(mask: np.ndarray) -> np.ndarray:
     return np.where(labels == best_index, 255, 0).astype(np.uint8)
 
 
+def keep_largest_component(mask: np.ndarray) -> np.ndarray:
+    if mask.ndim != 2:
+        raise ValueError("mask must be a single channel binary image")
+    binary = np.where(mask > 0, 255, 0).astype(np.uint8)
+    return _largest_component(binary)
+
+
 def extract_centerline(mask: np.ndarray, near_bottom_ratio: float = 0.45) -> CenterlineResult:
     if mask.ndim != 2:
         raise ValueError("mask must be a single channel binary image")

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .geometry import CenterlineResult, draw_centerline, extract_centerline
+from .geometry import CenterlineResult, draw_centerline, extract_centerline, keep_largest_component
 from .yolo_seg_onnx import SegmentationDetection, YoloSegOnnx
 
 
@@ -27,8 +27,12 @@ class CenterlinePipeline:
         iou_thres: float,
         mask_thres: float,
         near_bottom_ratio: float,
+        segment_bottom_ratio: float = 1.0,
+        npu_cores: str = "0_1_2",
         debug: bool = False,
         draw_boxes: bool = False,
+        draw_mask: bool = False,
+        infer_only: bool = False,
     ) -> None:
         self.model = YoloSegOnnx(
             model_path=model_path,
@@ -36,12 +40,57 @@ class CenterlinePipeline:
             conf_thres=conf_thres,
             iou_thres=iou_thres,
             mask_thres=mask_thres,
+            npu_cores=npu_cores,
         )
         self.target_class = target_class
         self.near_bottom_ratio = near_bottom_ratio
+        self.segment_bottom_ratio = float(np.clip(segment_bottom_ratio, 0.05, 1.0))
         self.debug = bool(debug)
         self.draw_boxes = bool(draw_boxes)
+        self.draw_mask = bool(draw_mask)
+        self.infer_only = bool(infer_only)
         self.frame_index = 0
+
+    def _crop_for_segmentation(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, int]:
+        height = frame_bgr.shape[0]
+        start_y = int(round(height * (1.0 - self.segment_bottom_ratio)))
+        start_y = max(0, min(height - 1, start_y))
+        return frame_bgr[start_y:, :], start_y
+
+    def _restore_mask_to_full_frame(
+        self,
+        roi_mask: np.ndarray,
+        frame_shape: tuple[int, int, int],
+        start_y: int,
+    ) -> np.ndarray:
+        full_mask = np.zeros(frame_shape[:2], dtype=np.uint8)
+        full_mask[start_y:start_y + roi_mask.shape[0], :roi_mask.shape[1]] = roi_mask
+        return full_mask
+
+    def _restore_detections_to_full_frame(
+        self,
+        detections: list[SegmentationDetection],
+        frame_shape: tuple[int, int, int],
+        start_y: int,
+    ) -> list[SegmentationDetection]:
+        if start_y <= 0:
+            return detections
+
+        restored: list[SegmentationDetection] = []
+        for det in detections:
+            full_mask = self._restore_mask_to_full_frame(det.mask, frame_shape, start_y)
+            box = det.box.copy()
+            box[1] += start_y
+            box[3] += start_y
+            restored.append(
+                SegmentationDetection(
+                    box=box,
+                    score=det.score,
+                    class_id=det.class_id,
+                    mask=full_mask,
+                )
+            )
+        return restored
 
     def _merge_masks(self, detections: list[SegmentationDetection], frame_shape: tuple[int, int, int]) -> np.ndarray:
         height, width = frame_shape[:2]
@@ -60,8 +109,27 @@ class CenterlinePipeline:
 
     def process(self, frame_bgr: np.ndarray) -> FrameResult:
         self.frame_index += 1
-        detections = self.model.infer(frame_bgr, target_class=self.target_class)
+        infer_frame, seg_start_y = self._crop_for_segmentation(frame_bgr)
+        if self.infer_only:
+            _ = self.model.forward_only(infer_frame)
+            empty_mask = np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+            centerline = CenterlineResult(found=False)
+            if self.debug:
+                print(
+                    f"[debug] frame={self.frame_index} infer_only=True",
+                    flush=True,
+                )
+            return FrameResult(
+                detections=[],
+                lane_mask=empty_mask,
+                centerline=centerline,
+                overlay=frame_bgr.copy(),
+            )
+
+        detections = self.model.infer(infer_frame, target_class=self.target_class)
+        detections = self._restore_detections_to_full_frame(detections, frame_bgr.shape, seg_start_y)
         lane_mask = self._merge_masks(detections, frame_bgr.shape)
+        lane_mask = keep_largest_component(lane_mask)
         centerline = extract_centerline(lane_mask, near_bottom_ratio=self.near_bottom_ratio)
         if self.debug:
             mask_pixels = int(np.count_nonzero(lane_mask))
@@ -71,7 +139,9 @@ class CenterlinePipeline:
                 flush=True,
             )
 
-        overlay = self._draw_mask(frame_bgr, lane_mask)
+        overlay = frame_bgr.copy()
+        if self.draw_mask:
+            overlay = self._draw_mask(overlay, lane_mask)
         if centerline.debug_mask is not None:
             start_y = int(frame_bgr.shape[0] * (1.0 - self.near_bottom_ratio))
         else:
