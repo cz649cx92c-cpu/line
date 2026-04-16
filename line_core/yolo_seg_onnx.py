@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+try:
+    import onnxruntime as ort
+except Exception:
+    ort = None
+
+try:
+    from rknnlite.api import RKNNLite
+except Exception:
+    RKNNLite = None
+
+
+@dataclass
+class SegmentationDetection:
+    box: np.ndarray
+    score: float
+    class_id: int
+    mask: np.ndarray
+
+
+class YoloSegOnnx:
+    def __init__(
+        self,
+        model_path: str | Path,
+        num_classes: int,
+        conf_thres: float = 0.25,
+        iou_thres: float = 0.45,
+        mask_thres: float = 0.5,
+    ) -> None:
+        self.model_path = str(model_path)
+        self.model_suffix = Path(self.model_path).suffix.lower()
+        self.num_classes = int(num_classes)
+        self.conf_thres = float(conf_thres)
+        self.iou_thres = float(iou_thres)
+        self.mask_thres = float(mask_thres)
+        self.backend = ""
+        self.session: Any = None
+        self.input_name = ""
+        self.output_names: list[str] = []
+        self.input_height = 640
+        self.input_width = 640
+
+        if self.model_suffix == ".onnx":
+            if ort is None:
+                raise RuntimeError("onnxruntime is not available, cannot load .onnx model")
+            self.backend = "onnx"
+            providers = ["CPUExecutionProvider"]
+            self.session = ort.InferenceSession(self.model_path, providers=providers)
+            self.input_meta = self.session.get_inputs()[0]
+            self.input_name = self.input_meta.name
+            self.output_names = [item.name for item in self.session.get_outputs()]
+
+            input_shape = self.input_meta.shape
+            self.input_height = int(input_shape[2])
+            self.input_width = int(input_shape[3])
+        elif self.model_suffix == ".rknn":
+            if RKNNLite is None:
+                raise RuntimeError("rknnlite is not available, cannot load .rknn model")
+            self.backend = "rknn"
+            self.session = RKNNLite()
+            load_code = self.session.load_rknn(self.model_path)
+            if load_code != 0:
+                raise RuntimeError(f"RKNN load_rknn failed with code {load_code}")
+            init_code = self.session.init_runtime(core_mask=RKNNLite.NPU_CORE_AUTO)
+            if init_code != 0:
+                raise RuntimeError(f"RKNN init_runtime failed with code {init_code}")
+        else:
+            raise RuntimeError(f"Unsupported model suffix: {self.model_suffix}")
+
+    def _preprocess(self, image_bgr: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
+        height, width = image_bgr.shape[:2]
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(image_rgb, (self.input_width, self.input_height), interpolation=cv2.INTER_LINEAR)
+        if self.backend == "onnx":
+            tensor = resized.astype(np.float32) / 255.0
+            tensor = np.transpose(tensor, (2, 0, 1))[None, ...]
+            return tensor, (width, height)
+        if self.backend == "rknn":
+            tensor = np.expand_dims(resized.astype(np.uint8), axis=0)
+            return tensor, (width, height)
+        raise RuntimeError(f"Unsupported backend: {self.backend}")
+
+    def _normalize_outputs(self, outputs: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        pred = None
+        proto = None
+        output_shapes: list[tuple[int, ...] | None] = []
+        for output in outputs:
+            if output.ndim == 4 and output.shape[-1] == 1:
+                output = np.squeeze(output, axis=-1)
+            output_shapes.append(getattr(output, "shape", None))
+            if output.ndim == 3:
+                pred = output
+            elif output.ndim == 4:
+                proto = output
+        if pred is None or proto is None:
+            raise RuntimeError(f"Unsupported model outputs, shapes={output_shapes}")
+        pred = np.squeeze(pred, axis=0)
+        proto = np.squeeze(proto, axis=0)
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T
+        return pred, proto
+
+    def _boxes_from_xywh(self, boxes_xywh: np.ndarray, image_size: tuple[int, int]) -> np.ndarray:
+        width, height = image_size
+        boxes = boxes_xywh.copy().astype(np.float32)
+        x_c = boxes[:, 0]
+        y_c = boxes[:, 1]
+        w = boxes[:, 2]
+        h = boxes[:, 3]
+        boxes[:, 0] = (x_c - w * 0.5) * (width / self.input_width)
+        boxes[:, 1] = (y_c - h * 0.5) * (height / self.input_height)
+        boxes[:, 2] = (x_c + w * 0.5) * (width / self.input_width)
+        boxes[:, 3] = (y_c + h * 0.5) * (height / self.input_height)
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, width - 1)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, height - 1)
+        return boxes
+
+    def _build_mask(
+        self,
+        coeff: np.ndarray,
+        proto: np.ndarray,
+        box_xyxy: np.ndarray,
+        image_size: tuple[int, int],
+    ) -> np.ndarray:
+        mask_channels, proto_h, proto_w = proto.shape
+        proto_flat = proto.reshape(mask_channels, -1)
+        mask = coeff @ proto_flat
+        mask = 1.0 / (1.0 + np.exp(-mask))
+        mask = mask.reshape(proto_h, proto_w)
+        mask = cv2.resize(mask, image_size, interpolation=cv2.INTER_LINEAR)
+
+        x1, y1, x2, y2 = box_xyxy.astype(int)
+        image_w, image_h = image_size
+        x1 = int(np.clip(x1, 0, image_w - 1))
+        x2 = int(np.clip(x2, 0, image_w - 1))
+        y1 = int(np.clip(y1, 0, image_h - 1))
+        y2 = int(np.clip(y2, 0, image_h - 1))
+        crop = np.zeros_like(mask, dtype=np.uint8)
+        if x2 > x1 and y2 > y1:
+            crop[y1:y2, x1:x2] = 1
+        binary = np.where((mask >= self.mask_thres) & (crop > 0), 255, 0).astype(np.uint8)
+        return binary
+
+    def infer(self, image_bgr: np.ndarray, target_class: int | None = None) -> list[SegmentationDetection]:
+        tensor, image_size = self._preprocess(image_bgr)
+        if self.backend == "onnx":
+            raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        elif self.backend == "rknn":
+            raw_outputs = self.session.inference(inputs=[tensor])
+        else:
+            raise RuntimeError(f"Unsupported backend: {self.backend}")
+        pred, proto = self._normalize_outputs(raw_outputs)
+
+        nm = proto.shape[0]
+        expected = 4 + self.num_classes + nm
+        if pred.shape[1] != expected:
+            raise RuntimeError(
+                f"Model output shape mismatch: got {pred.shape[1]}, expected {expected} "
+                f"(4 box + {self.num_classes} cls + {nm} mask coeff)"
+            )
+
+        boxes_xywh = pred[:, :4]
+        cls_scores = pred[:, 4:4 + self.num_classes]
+        mask_coeffs = pred[:, 4 + self.num_classes:]
+
+        class_ids = np.argmax(cls_scores, axis=1)
+        scores = cls_scores[np.arange(cls_scores.shape[0]), class_ids]
+
+        keep = scores >= self.conf_thres
+        if target_class is not None:
+            keep &= class_ids == int(target_class)
+        if not np.any(keep):
+            return []
+
+        boxes = self._boxes_from_xywh(boxes_xywh[keep], image_size)
+        scores = scores[keep]
+        class_ids = class_ids[keep]
+        coeffs = mask_coeffs[keep]
+
+        nms_boxes = []
+        for box in boxes:
+            x1, y1, x2, y2 = box.tolist()
+            nms_boxes.append([float(x1), float(y1), float(x2 - x1), float(y2 - y1)])
+        indices = cv2.dnn.NMSBoxes(nms_boxes, scores.tolist(), self.conf_thres, self.iou_thres)
+        if len(indices) == 0:
+            return []
+        indices = np.asarray(indices).reshape(-1)
+
+        detections: list[SegmentationDetection] = []
+        for idx in indices:
+            box = boxes[idx]
+            mask = self._build_mask(coeffs[idx], proto, box, image_size)
+            detections.append(
+                SegmentationDetection(
+                    box=box,
+                    score=float(scores[idx]),
+                    class_id=int(class_ids[idx]),
+                    mask=mask,
+                )
+            )
+        return detections
+
+    def release(self) -> None:
+        if self.backend == "rknn" and self.session is not None:
+            try:
+                self.session.release()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.release()

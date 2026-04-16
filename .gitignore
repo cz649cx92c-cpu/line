@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+models/
+*.onnx
+*.rknn
+
+*.mp4
+*.jpg
+*.jpeg
+*.png
+*.pdf
