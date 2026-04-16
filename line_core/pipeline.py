@@ -92,12 +92,12 @@ class CenterlinePipeline:
             )
         return restored
 
-    def _merge_masks(self, detections: list[SegmentationDetection], frame_shape: tuple[int, int, int]) -> np.ndarray:
-        height, width = frame_shape[:2]
-        merged = np.zeros((height, width), dtype=np.uint8)
-        for det in detections:
-            merged = cv2.bitwise_or(merged, det.mask)
-        return merged
+    def _primary_mask(self, detections: list[SegmentationDetection], frame_shape: tuple[int, int, int]) -> np.ndarray:
+        if not detections:
+            return np.zeros(frame_shape[:2], dtype=np.uint8)
+
+        best_det = max(detections, key=lambda det: int(np.count_nonzero(det.mask)))
+        return best_det.mask
 
     def _draw_mask(self, frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
         overlay = frame.copy()
@@ -128,7 +128,7 @@ class CenterlinePipeline:
 
         detections = self.model.infer(infer_frame, target_class=self.target_class)
         detections = self._restore_detections_to_full_frame(detections, frame_bgr.shape, seg_start_y)
-        lane_mask = self._merge_masks(detections, frame_bgr.shape)
+        lane_mask = self._primary_mask(detections, frame_bgr.shape)
         lane_mask = keep_largest_component(lane_mask)
         centerline = extract_centerline(lane_mask, near_bottom_ratio=self.near_bottom_ratio)
         if self.debug:

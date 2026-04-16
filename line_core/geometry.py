@@ -48,13 +48,25 @@ def _intersection(left_line: LineModel, right_line: LineModel) -> tuple[float, f
 def _collect_boundary_points(mask: np.ndarray, start_y: int) -> tuple[np.ndarray, np.ndarray]:
     left_points: list[tuple[int, int]] = []
     right_points: list[tuple[int, int]] = []
-    height, _ = mask.shape
-    for y in range(start_y, height):
-        xs = np.where(mask[y] > 0)[0]
-        if xs.size < 4:
+    ys, xs = np.where(mask > 0)
+    if xs.size == 0 or ys.size == 0:
+        return np.empty((0, 2), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+
+    x_min = int(xs.min())
+    x_max = int(xs.max())
+    y_min = int(ys.min())
+    y_max = int(ys.max())
+    row_start = max(start_y, y_min)
+
+    for y in range(row_start, y_max + 1):
+        row = mask[y, x_min:x_max + 1]
+        row_xs = np.flatnonzero(row)
+        if row_xs.size < 4:
             continue
-        left_points.append((int(xs.min()), y))
-        right_points.append((int(xs.max()), y))
+        left_x = x_min + int(row_xs[0])
+        right_x = x_min + int(row_xs[-1])
+        left_points.append((left_x, y))
+        right_points.append((right_x, y))
     if not left_points or not right_points:
         return np.empty((0, 2), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
     return np.asarray(left_points, dtype=np.int32), np.asarray(right_points, dtype=np.int32)
@@ -86,8 +98,6 @@ def extract_centerline(mask: np.ndarray, near_bottom_ratio: float = 0.45) -> Cen
         raise ValueError("mask must be a single channel binary image")
 
     binary = np.where(mask > 0, 255, 0).astype(np.uint8)
-    binary = _largest_component(binary)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
 
     height, width = binary.shape
     start_y = max(0, min(height - 1, int(height * (1.0 - near_bottom_ratio))))
