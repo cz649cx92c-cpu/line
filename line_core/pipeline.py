@@ -14,7 +14,7 @@ class FrameResult:
     detections: list[SegmentationDetection]
     lane_mask: np.ndarray
     centerline: CenterlineResult
-    overlay: np.ndarray
+    frame: np.ndarray
 
 
 class CenterlinePipeline:
@@ -29,6 +29,7 @@ class CenterlinePipeline:
         near_bottom_ratio: float,
         segment_bottom_ratio: float = 1.0,
         npu_cores: str = "0_1_2",
+        max_mask_candidates: int = 1,
         debug: bool = False,
         draw_boxes: bool = False,
         draw_mask: bool = False,
@@ -41,6 +42,7 @@ class CenterlinePipeline:
             iou_thres=iou_thres,
             mask_thres=mask_thres,
             npu_cores=npu_cores,
+            max_mask_candidates=max_mask_candidates,
         )
         self.target_class = target_class
         self.near_bottom_ratio = near_bottom_ratio
@@ -107,12 +109,51 @@ class CenterlinePipeline:
         overlay = cv2.addWeighted(overlay, 1.0, color_mask, 0.35, 0)
         return overlay
 
+    def render_result(self, result: FrameResult, infer_fps: float | None = None) -> np.ndarray:
+        canvas = result.frame.copy()
+        if self.draw_mask:
+            canvas = self._draw_mask(canvas, result.lane_mask)
+
+        if result.centerline.debug_mask is not None:
+            start_y = int(result.frame.shape[0] * (1.0 - self.near_bottom_ratio))
+        else:
+            start_y = None
+        canvas = draw_centerline(canvas, result.centerline, near_top_y=start_y)
+
+        if self.draw_boxes:
+            for det in result.detections:
+                x1, y1, x2, y2 = det.box.astype(int).tolist()
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 255, 0), 2, cv2.LINE_AA)
+                cv2.putText(
+                    canvas,
+                    f"cls={det.class_id} conf={det.score:.2f}",
+                    (x1, max(24, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        if infer_fps is not None:
+            cv2.putText(
+                canvas,
+                f"infer_fps={infer_fps:.1f}",
+                (18, 64),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        return canvas
+
     def process(self, frame_bgr: np.ndarray) -> FrameResult:
         self.frame_index += 1
         infer_frame, seg_start_y = self._crop_for_segmentation(frame_bgr)
         if self.infer_only:
             _ = self.model.forward_only(infer_frame)
-            empty_mask = np.zeros(frame_bgr.shape[:2], dtype=np.uint8)
+            empty_mask = np.zeros(infer_frame.shape[:2], dtype=np.uint8)
             centerline = CenterlineResult(found=False)
             if self.debug:
                 print(
@@ -123,7 +164,7 @@ class CenterlinePipeline:
                 detections=[],
                 lane_mask=empty_mask,
                 centerline=centerline,
-                overlay=frame_bgr.copy(),
+                frame=frame_bgr,
             )
 
         detections = self.model.infer(infer_frame, target_class=self.target_class)
@@ -139,33 +180,9 @@ class CenterlinePipeline:
                 flush=True,
             )
 
-        overlay = frame_bgr.copy()
-        if self.draw_mask:
-            overlay = self._draw_mask(overlay, lane_mask)
-        if centerline.debug_mask is not None:
-            start_y = int(frame_bgr.shape[0] * (1.0 - self.near_bottom_ratio))
-        else:
-            start_y = None
-        overlay = draw_centerline(overlay, centerline, near_top_y=start_y)
-
-        if self.draw_boxes:
-            for det in detections:
-                x1, y1, x2, y2 = det.box.astype(int).tolist()
-                cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 0), 2, cv2.LINE_AA)
-                cv2.putText(
-                    overlay,
-                    f"cls={det.class_id} conf={det.score:.2f}",
-                    (x1, max(24, y1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 0),
-                    2,
-                    cv2.LINE_AA,
-                )
-
         return FrameResult(
             detections=detections,
             lane_mask=lane_mask,
             centerline=centerline,
-            overlay=overlay,
+            frame=frame_bgr,
         )

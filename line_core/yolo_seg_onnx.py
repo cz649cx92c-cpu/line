@@ -37,6 +37,7 @@ class YoloSegOnnx:
         iou_thres: float = 0.45,
         mask_thres: float = 0.5,
         npu_cores: str = "0_1_2",
+        max_mask_candidates: int = 1,
     ) -> None:
         self.model_path = str(model_path)
         self.model_suffix = Path(self.model_path).suffix.lower()
@@ -45,6 +46,7 @@ class YoloSegOnnx:
         self.iou_thres = float(iou_thres)
         self.mask_thres = float(mask_thres)
         self.npu_cores = str(npu_cores).lower()
+        self.max_mask_candidates = max(1, int(max_mask_candidates))
         self.backend = ""
         self.session: Any = None
         self.input_name = ""
@@ -189,6 +191,56 @@ class YoloSegOnnx:
         binary = np.where((mask >= self.mask_thres) & (crop > 0), 255, 0).astype(np.uint8)
         return binary
 
+    def _build_mask_fast(
+        self,
+        coeff: np.ndarray,
+        proto: np.ndarray,
+        proto_flat: np.ndarray,
+        box_xyxy: np.ndarray,
+        image_size: tuple[int, int],
+    ) -> np.ndarray:
+        _, proto_h, proto_w = proto.shape
+        image_w, image_h = image_size
+
+        mask_small = coeff @ proto_flat
+        mask_small = 1.0 / (1.0 + np.exp(-mask_small))
+        mask_small = mask_small.reshape(proto_h, proto_w)
+
+        x1, y1, x2, y2 = box_xyxy.astype(np.float32)
+        x1 = float(np.clip(x1, 0, image_w - 1))
+        x2 = float(np.clip(x2, 0, image_w - 1))
+        y1 = float(np.clip(y1, 0, image_h - 1))
+        y2 = float(np.clip(y2, 0, image_h - 1))
+        if x2 <= x1 or y2 <= y1:
+            return np.zeros((image_h, image_w), dtype=np.uint8)
+
+        sx = proto_w / image_w
+        sy = proto_h / image_h
+
+        px1 = int(np.clip(np.floor(x1 * sx), 0, proto_w - 1))
+        px2 = int(np.clip(np.ceil(x2 * sx), px1 + 1, proto_w))
+        py1 = int(np.clip(np.floor(y1 * sy), 0, proto_h - 1))
+        py2 = int(np.clip(np.ceil(y2 * sy), py1 + 1, proto_h))
+
+        crop_small = mask_small[py1:py2, px1:px2]
+        if crop_small.size == 0:
+            return np.zeros((image_h, image_w), dtype=np.uint8)
+
+        bx1, by1, bx2, by2 = map(int, map(round, [x1, y1, x2, y2]))
+        bx1 = max(0, min(image_w - 1, bx1))
+        bx2 = max(bx1 + 1, min(image_w, bx2))
+        by1 = max(0, min(image_h - 1, by1))
+        by2 = max(by1 + 1, min(image_h, by2))
+
+        box_w = bx2 - bx1
+        box_h = by2 - by1
+        crop_resized = cv2.resize(crop_small, (box_w, box_h), interpolation=cv2.INTER_LINEAR)
+        crop_bin = np.where(crop_resized >= self.mask_thres, 255, 0).astype(np.uint8)
+
+        full_mask = np.zeros((image_h, image_w), dtype=np.uint8)
+        full_mask[by1:by2, bx1:bx2] = crop_bin
+        return full_mask
+
     def infer(self, image_bgr: np.ndarray, target_class: int | None = None) -> list[SegmentationDetection]:
         tensor, image_size = self._preprocess(image_bgr)
         if self.backend == "onnx":
@@ -234,11 +286,14 @@ class YoloSegOnnx:
         if len(indices) == 0:
             return []
         indices = np.asarray(indices).reshape(-1)
+        indices = sorted(indices.tolist(), key=lambda i: float(scores[i]), reverse=True)
+        indices = indices[:self.max_mask_candidates]
+        proto_flat = proto.reshape(proto.shape[0], -1)
 
         detections: list[SegmentationDetection] = []
         for idx in indices:
             box = boxes[idx]
-            mask = self._build_mask(coeffs[idx], proto, box, image_size)
+            mask = self._build_mask_fast(coeffs[idx], proto, proto_flat, box, image_size)
             detections.append(
                 SegmentationDetection(
                     box=box,
