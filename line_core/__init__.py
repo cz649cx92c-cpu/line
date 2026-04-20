@@ -1,2 +1,1 @@
-"""Centerline extraction for trapezoid-like crop rows."""
-
+"""Minimal trapezoid extraction pipeline for segmented crop-row corridor."""

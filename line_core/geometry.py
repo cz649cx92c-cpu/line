@@ -7,171 +7,90 @@ import numpy as np
 
 
 @dataclass
-class LineModel:
-    slope: float
-    intercept: float
-
-    def x_at(self, y: float) -> float:
-        return self.slope * y + self.intercept
-
-
-@dataclass
 class CenterlineResult:
     found: bool
-    bottom_mid: tuple[int, int] | None = None
-    apex: tuple[int, int] | None = None
-    centerline: tuple[tuple[int, int], tuple[int, int]] | None = None
-    left_line: LineModel | None = None
-    right_line: LineModel | None = None
-    debug_mask: np.ndarray | None = None
-    lateral_error_px: float | None = None
+    top: tuple[int, int] | None = None
+    bottom: tuple[int, int] | None = None
+    length: float = 0.0
 
 
-def _fit_line(points: np.ndarray) -> LineModel | None:
-    if points.shape[0] < 2:
+def _as_binary_u8(mask: np.ndarray) -> np.ndarray:
+    if mask.ndim != 2:
+        raise ValueError("mask must be a single channel binary image")
+    if mask.dtype == np.uint8:
+        max_value = int(mask.max()) if mask.size > 0 else 0
+        if max_value <= 1:
+            return mask * np.uint8(255)
+        return mask
+    _, binary = cv2.threshold(mask, 0, 255, cv2.THRESH_BINARY)
+    return binary.astype(np.uint8, copy=False)
+
+
+def _band_center(mask: np.ndarray, y_start: int, y_end: int) -> tuple[int, int] | None:
+    y_start = max(0, min(mask.shape[0] - 1, int(y_start)))
+    y_end = max(0, min(mask.shape[0], int(y_end)))
+    if y_end <= y_start:
         return None
-    ys = points[:, 1].astype(np.float32)
-    xs = points[:, 0].astype(np.float32)
-    slope, intercept = np.polyfit(ys, xs, 1)
-    return LineModel(float(slope), float(intercept))
 
+    centers_x: list[float] = []
+    centers_y: list[float] = []
+    for y in range(y_start, y_end):
+        xs = np.flatnonzero(mask[y] > 0)
+        if xs.size < 2:
+            continue
+        centers_x.append(float(xs[0] + xs[-1]) * 0.5)
+        centers_y.append(float(y))
 
-def _intersection(left_line: LineModel, right_line: LineModel) -> tuple[float, float] | None:
-    denom = left_line.slope - right_line.slope
-    if abs(denom) < 1e-6:
+    if not centers_x:
         return None
-    y = (right_line.intercept - left_line.intercept) / denom
-    x = left_line.x_at(y)
-    return float(x), float(y)
+    return int(round(float(np.median(centers_x)))), int(round(float(np.median(centers_y))))
 
 
-def _collect_boundary_points(mask: np.ndarray, start_y: int) -> tuple[np.ndarray, np.ndarray]:
-    left_points: list[tuple[int, int]] = []
-    right_points: list[tuple[int, int]] = []
-    ys, xs = np.where(mask > 0)
+def find_centerline(mask: np.ndarray) -> CenterlineResult:
+    binary = _as_binary_u8(mask)
+    ys, xs = np.where(binary > 0)
     if xs.size == 0 or ys.size == 0:
-        return np.empty((0, 2), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+        return CenterlineResult(found=False)
 
-    x_min = int(xs.min())
-    x_max = int(xs.max())
     y_min = int(ys.min())
     y_max = int(ys.max())
-    row_start = max(start_y, y_min)
+    height = max(1, y_max - y_min + 1)
+    band = max(3, min(8, height // 6))
 
-    for y in range(row_start, y_max + 1):
-        row = mask[y, x_min:x_max + 1]
-        row_xs = np.flatnonzero(row)
-        if row_xs.size < 4:
-            continue
-        left_x = x_min + int(row_xs[0])
-        right_x = x_min + int(row_xs[-1])
-        left_points.append((left_x, y))
-        right_points.append((right_x, y))
-    if not left_points or not right_points:
-        return np.empty((0, 2), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
-    return np.asarray(left_points, dtype=np.int32), np.asarray(right_points, dtype=np.int32)
+    top = _band_center(binary, y_min, y_min + band)
+    bottom = _band_center(binary, y_max - band + 1, y_max + 1)
+    if top is None or bottom is None:
+        return CenterlineResult(found=False)
+
+    dx = float(bottom[0] - top[0])
+    dy = float(bottom[1] - top[1])
+    length = float((dx * dx + dy * dy) ** 0.5)
+    return CenterlineResult(found=True, top=top, bottom=bottom, length=length)
 
 
-def _largest_component(mask: np.ndarray) -> np.ndarray:
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    if num_labels <= 1:
-        return mask
-    best_index = 1
-    best_area = 0
-    for idx in range(1, num_labels):
-        area = int(stats[idx, cv2.CC_STAT_AREA])
-        if area > best_area:
-            best_area = area
-            best_index = idx
-    return np.where(labels == best_index, 255, 0).astype(np.uint8)
+def find_centerline_bottom_roi(mask: np.ndarray, bottom_ratio: float = 0.6) -> CenterlineResult:
+    binary = _as_binary_u8(mask)
+    if binary.size == 0:
+        return CenterlineResult(found=False)
+
+    h, _ = binary.shape
+    y0 = int(round(h * (1.0 - float(np.clip(bottom_ratio, 0.05, 1.0)))))
+    y0 = max(0, min(h - 1, y0))
+    roi = binary[y0:, :]
+
+    result = find_centerline(roi)
+    if not result.found or result.top is None or result.bottom is None:
+        return result
+    top = (result.top[0], result.top[1] + y0)
+    bottom = (result.bottom[0], result.bottom[1] + y0)
+    return CenterlineResult(found=True, top=top, bottom=bottom, length=result.length)
 
 
-def keep_largest_component(mask: np.ndarray) -> np.ndarray:
-    if mask.ndim != 2:
-        raise ValueError("mask must be a single channel binary image")
-    binary = np.where(mask > 0, 255, 0).astype(np.uint8)
-    return _largest_component(binary)
+def draw_centerline(frame: np.ndarray, centerline: CenterlineResult) -> np.ndarray:
+    if not centerline.found or centerline.top is None or centerline.bottom is None:
+        return frame
 
-
-def extract_centerline(mask: np.ndarray, near_bottom_ratio: float = 0.45) -> CenterlineResult:
-    if mask.ndim != 2:
-        raise ValueError("mask must be a single channel binary image")
-
-    binary = np.where(mask > 0, 255, 0).astype(np.uint8)
-
-    height, width = binary.shape
-    start_y = max(0, min(height - 1, int(height * (1.0 - near_bottom_ratio))))
-    left_points, right_points = _collect_boundary_points(binary, start_y)
-    if left_points.shape[0] < 6 or right_points.shape[0] < 6:
-        return CenterlineResult(found=False, debug_mask=binary)
-
-    left_line = _fit_line(left_points)
-    right_line = _fit_line(right_points)
-    if left_line is None or right_line is None:
-        return CenterlineResult(found=False, debug_mask=binary)
-
-    bottom_y = height - 1
-    left_bottom_x = left_line.x_at(bottom_y)
-    right_bottom_x = right_line.x_at(bottom_y)
-    bottom_mid_x = (left_bottom_x + right_bottom_x) * 0.5
-    bottom_mid = (int(round(bottom_mid_x)), bottom_y)
-
-    cross = _intersection(left_line, right_line)
-    if cross is None:
-        apex = (int(round(bottom_mid_x)), start_y)
-    else:
-        apex_x, apex_y = cross
-        apex = (
-            int(round(np.clip(apex_x, -width, width * 2))),
-            int(round(np.clip(apex_y, -height, height * 2))),
-        )
-
-    image_center_x = width * 0.5
-    lateral_error_px = float(bottom_mid_x - image_center_x)
-    return CenterlineResult(
-        found=True,
-        bottom_mid=bottom_mid,
-        apex=apex,
-        centerline=(bottom_mid, apex),
-        left_line=left_line,
-        right_line=right_line,
-        debug_mask=binary,
-        lateral_error_px=lateral_error_px,
-    )
-
-
-def draw_centerline(frame: np.ndarray, result: CenterlineResult, near_top_y: int | None = None) -> np.ndarray:
-    canvas = frame.copy()
-    if not result.found or result.centerline is None or result.bottom_mid is None or result.apex is None:
-        return canvas
-
-    height, width = canvas.shape[:2]
-    top_y = 0 if near_top_y is None else near_top_y
-    bottom_y = height - 1
-
-    if result.left_line is not None:
-        p1 = (int(round(result.left_line.x_at(top_y))), top_y)
-        p2 = (int(round(result.left_line.x_at(bottom_y))), bottom_y)
-        cv2.line(canvas, p1, p2, (255, 120, 0), 2, cv2.LINE_AA)
-    if result.right_line is not None:
-        p1 = (int(round(result.right_line.x_at(top_y))), top_y)
-        p2 = (int(round(result.right_line.x_at(bottom_y))), bottom_y)
-        cv2.line(canvas, p1, p2, (0, 160, 255), 2, cv2.LINE_AA)
-
-    cv2.line(canvas, result.centerline[0], result.centerline[1], (0, 0, 255), 3, cv2.LINE_AA)
-    cv2.circle(canvas, result.bottom_mid, 6, (0, 255, 255), -1, cv2.LINE_AA)
-    cv2.circle(canvas, result.apex, 6, (255, 0, 255), -1, cv2.LINE_AA)
-
-    lateral = result.lateral_error_px if result.lateral_error_px is not None else 0.0
-    cv2.putText(
-        canvas,
-        f"lateral_error_px={lateral:.1f}",
-        (18, 32),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0, 255, 255),
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.line(canvas, (width // 2, 0), (width // 2, height - 1), (180, 180, 180), 1, cv2.LINE_AA)
-    return canvas
+    cv2.line(frame, centerline.top, centerline.bottom, (0, 0, 255), 3, cv2.LINE_AA)
+    cv2.circle(frame, centerline.top, 5, (255, 0, 255), -1, cv2.LINE_AA)
+    cv2.circle(frame, centerline.bottom, 5, (0, 255, 255), -1, cv2.LINE_AA)
+    return frame

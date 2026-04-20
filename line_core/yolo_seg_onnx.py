@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from contextlib import contextmanager
+import time
 
 import cv2
 import numpy as np
@@ -37,7 +38,6 @@ class YoloSegOnnx:
         iou_thres: float = 0.45,
         mask_thres: float = 0.5,
         npu_cores: str = "0_1_2",
-        max_mask_candidates: int = 1,
     ) -> None:
         self.model_path = str(model_path)
         self.model_suffix = Path(self.model_path).suffix.lower()
@@ -46,13 +46,13 @@ class YoloSegOnnx:
         self.iou_thres = float(iou_thres)
         self.mask_thres = float(mask_thres)
         self.npu_cores = str(npu_cores).lower()
-        self.max_mask_candidates = max(1, int(max_mask_candidates))
         self.backend = ""
         self.session: Any = None
         self.input_name = ""
         self.output_names: list[str] = []
         self.input_height = 640
         self.input_width = 640
+        self.last_timings_ms: dict[str, float] = {}
 
         if self.model_suffix == ".onnx":
             if ort is None:
@@ -194,16 +194,20 @@ class YoloSegOnnx:
     def _build_mask_fast(
         self,
         coeff: np.ndarray,
-        proto: np.ndarray,
         proto_flat: np.ndarray,
+        proto_shape: tuple[int, int, int],
         box_xyxy: np.ndarray,
         image_size: tuple[int, int],
-    ) -> np.ndarray:
-        _, proto_h, proto_w = proto.shape
+    ) -> tuple[np.ndarray, np.ndarray]:
+        _, proto_h, proto_w = proto_shape
         image_w, image_h = image_size
 
         mask_small = coeff @ proto_flat
-        mask_small = 1.0 / (1.0 + np.exp(-mask_small))
+        mask_small = mask_small.astype(np.float32, copy=False)
+        np.negative(mask_small, out=mask_small)
+        np.exp(mask_small, out=mask_small)
+        mask_small += 1.0
+        np.reciprocal(mask_small, out=mask_small)
         mask_small = mask_small.reshape(proto_h, proto_w)
 
         x1, y1, x2, y2 = box_xyxy.astype(np.float32)
@@ -212,7 +216,7 @@ class YoloSegOnnx:
         y1 = float(np.clip(y1, 0, image_h - 1))
         y2 = float(np.clip(y2, 0, image_h - 1))
         if x2 <= x1 or y2 <= y1:
-            return np.zeros((image_h, image_w), dtype=np.uint8)
+            return np.zeros((0, 0), dtype=np.uint8), np.zeros((4,), dtype=np.int32)
 
         sx = proto_w / image_w
         sy = proto_h / image_h
@@ -224,7 +228,7 @@ class YoloSegOnnx:
 
         crop_small = mask_small[py1:py2, px1:px2]
         if crop_small.size == 0:
-            return np.zeros((image_h, image_w), dtype=np.uint8)
+            return np.zeros((0, 0), dtype=np.uint8), np.zeros((4,), dtype=np.int32)
 
         bx1, by1, bx2, by2 = map(int, map(round, [x1, y1, x2, y2]))
         bx1 = max(0, min(image_w - 1, bx1))
@@ -235,14 +239,16 @@ class YoloSegOnnx:
         box_w = bx2 - bx1
         box_h = by2 - by1
         crop_resized = cv2.resize(crop_small, (box_w, box_h), interpolation=cv2.INTER_LINEAR)
-        crop_bin = np.where(crop_resized >= self.mask_thres, 255, 0).astype(np.uint8)
+        crop_bin = cv2.compare(crop_resized, self.mask_thres, cv2.CMP_GE)
+        box_int = np.asarray([bx1, by1, bx2, by2], dtype=np.int32)
+        return crop_bin, box_int
 
-        full_mask = np.zeros((image_h, image_w), dtype=np.uint8)
-        full_mask[by1:by2, bx1:bx2] = crop_bin
-        return full_mask
+    def raw_outputs(self, image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        tick = time.perf_counter()
+        tensor, _image_size = self._preprocess(image_bgr)
+        preprocess_ms = (time.perf_counter() - tick) * 1000.0
 
-    def infer(self, image_bgr: np.ndarray, target_class: int | None = None) -> list[SegmentationDetection]:
-        tensor, image_size = self._preprocess(image_bgr)
+        tick = time.perf_counter()
         if self.backend == "onnx":
             raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
         elif self.backend == "rknn":
@@ -250,7 +256,24 @@ class YoloSegOnnx:
                 raw_outputs = self.session.inference(inputs=[tensor])
         else:
             raise RuntimeError(f"Unsupported backend: {self.backend}")
+        session_ms = (time.perf_counter() - tick) * 1000.0
+
+        tick = time.perf_counter()
         pred, proto = self._normalize_outputs(raw_outputs)
+        postprocess_ms = (time.perf_counter() - tick) * 1000.0
+        self.last_timings_ms = {
+            "preprocess": preprocess_ms,
+            "session": session_ms,
+            "postprocess": postprocess_ms,
+        }
+        return pred, proto
+
+    def infer(self, image_bgr: np.ndarray, target_class: int | None = None) -> list[SegmentationDetection]:
+        image_size = (image_bgr.shape[1], image_bgr.shape[0])
+        pred, proto = self.raw_outputs(image_bgr)
+        preprocess_ms = float(self.last_timings_ms.get("preprocess", 0.0))
+        session_ms = float(self.last_timings_ms.get("session", 0.0))
+        tick = time.perf_counter()
 
         nm = proto.shape[0]
         expected = 4 + self.num_classes + nm
@@ -284,16 +307,23 @@ class YoloSegOnnx:
             nms_boxes.append([float(x1), float(y1), float(x2 - x1), float(y2 - y1)])
         indices = cv2.dnn.NMSBoxes(nms_boxes, scores.tolist(), self.conf_thres, self.iou_thres)
         if len(indices) == 0:
+            self.last_timings_ms = {
+                "preprocess": preprocess_ms,
+                "session": session_ms,
+                "postprocess": (time.perf_counter() - tick) * 1000.0,
+            }
             return []
         indices = np.asarray(indices).reshape(-1)
         indices = sorted(indices.tolist(), key=lambda i: float(scores[i]), reverse=True)
-        indices = indices[:self.max_mask_candidates]
+        indices = indices[:1]
         proto_flat = proto.reshape(proto.shape[0], -1)
+        proto_shape = tuple(proto.shape)
 
         detections: list[SegmentationDetection] = []
         for idx in indices:
-            box = boxes[idx]
-            mask = self._build_mask_fast(coeffs[idx], proto, proto_flat, box, image_size)
+            mask, box = self._build_mask_fast(coeffs[idx], proto_flat, proto_shape, boxes[idx], image_size)
+            if mask.size == 0:
+                continue
             detections.append(
                 SegmentationDetection(
                     box=box,
@@ -302,16 +332,12 @@ class YoloSegOnnx:
                     mask=mask,
                 )
             )
+        self.last_timings_ms = {
+            "preprocess": preprocess_ms,
+            "session": session_ms,
+            "postprocess": (time.perf_counter() - tick) * 1000.0,
+        }
         return detections
-
-    def forward_only(self, image_bgr: np.ndarray) -> list[np.ndarray]:
-        tensor, _ = self._preprocess(image_bgr)
-        if self.backend == "onnx":
-            return self.session.run(self.output_names, {self.input_name: tensor})
-        if self.backend == "rknn":
-            with self._mute_native_output():
-                return self.session.inference(inputs=[tensor])
-        raise RuntimeError(f"Unsupported backend: {self.backend}")
 
     def release(self) -> None:
         if self.backend == "rknn" and self.session is not None:
